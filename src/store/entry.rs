@@ -1,6 +1,6 @@
 //! One captured selection: every mime it was offered as, with its bytes.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use crate::{EntrySummary, util::mime, util::text};
 
@@ -10,6 +10,13 @@ pub type EntryId = u64;
 pub type Payloads = Vec<(String, Arc<[u8]>)>;
 
 const PREVIEW_BYTES: usize = 256;
+const INLINE_DEDUP_LIMIT: usize = 16;
+
+/// Identity key for a live non-empty payload allocation. Callers must only
+/// retain this key while at least one strong `Arc<[u8]>` keeps it alive.
+pub(crate) fn payload_key(payload: &Arc<[u8]>) -> usize {
+    Arc::as_ptr(payload).cast::<u8>().addr()
+}
 
 #[derive(Debug)]
 pub struct Entry {
@@ -41,18 +48,30 @@ impl Entry {
                 })
     }
 
-    /// Bytes held, counting a payload shared by aliases once.
+    /// Unique payload bytes held, counting each shared allocation once even
+    /// when aliases are not adjacent. Excludes MIME names, container overhead,
+    /// and allocator/process RSS.
     pub fn byte_size(&self) -> usize {
-        let mut previous: Option<&Arc<[u8]>> = None;
+        if self.mimes.len() <= INLINE_DEDUP_LIMIT {
+            return self
+                .mimes
+                .iter()
+                .enumerate()
+                .filter(|(index, (_, payload))| {
+                    !payload.is_empty()
+                        && !self.mimes[..*index]
+                            .iter()
+                            .any(|(_, earlier)| Arc::ptr_eq(earlier, payload))
+                })
+                .map(|(_, (_, payload))| payload.len())
+                .fold(0usize, usize::saturating_add);
+        }
+        let mut seen = HashSet::with_capacity(self.mimes.len());
         self.mimes
             .iter()
-            .filter(|(_, payload)| {
-                let fresh = previous.is_none_or(|previous| !Arc::ptr_eq(previous, payload));
-                previous = Some(payload);
-                fresh
-            })
+            .filter(|(_, payload)| !payload.is_empty() && seen.insert(payload_key(payload)))
             .map(|(_, payload)| payload.len())
-            .sum()
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn preview(&self) -> &str {
@@ -93,6 +112,33 @@ mod tests {
     #[test]
     fn shared_aliases_count_once() {
         assert_eq!(text_entry("hello").byte_size(), 5 + 8);
+    }
+
+    #[test]
+    fn non_adjacent_shared_aliases_count_once() {
+        let shared: Arc<[u8]> = Arc::from(&b"hello"[..]);
+        let entry = Entry {
+            id: 1,
+            mimes: vec![
+                ("text/plain;charset=utf-8".into(), Arc::clone(&shared)),
+                ("text/html".into(), Arc::from(&b"<b>x</b>"[..])),
+                ("UTF8_STRING".into(), shared),
+            ],
+        };
+        assert_eq!(entry.byte_size(), 5 + 8);
+    }
+
+    #[test]
+    fn large_mime_list_deduplicates_shared_aliases_and_ignores_empty() {
+        let shared: Arc<[u8]> = Arc::from(&b"abcdef"[..]);
+        let mut mimes = Vec::new();
+        for idx in 0..20 {
+            mimes.push((format!("x-test/alias-{idx}"), Arc::clone(&shared)));
+        }
+        mimes.push(("x-test/unique".into(), Arc::from(&b"1234"[..])));
+        mimes.push(("x-test/empty".into(), Arc::from(&b""[..])));
+        let entry = Entry { id: 1, mimes };
+        assert_eq!(entry.byte_size(), 6 + 4);
     }
 
     #[test]

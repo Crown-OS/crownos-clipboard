@@ -18,6 +18,31 @@ pub(crate) fn payload_key(payload: &Arc<[u8]>) -> usize {
     Arc::as_ptr(payload).cast::<u8>().addr()
 }
 
+/// Unique payload bytes across `mimes`, counting each shared allocation once
+/// even when aliases are not adjacent. Excludes MIME names, container
+/// overhead, and allocator/process RSS.
+pub(crate) fn payloads_byte_size(mimes: &[(String, Arc<[u8]>)]) -> usize {
+    if mimes.len() <= INLINE_DEDUP_LIMIT {
+        return mimes
+            .iter()
+            .enumerate()
+            .filter(|(index, (_, payload))| {
+                !payload.is_empty()
+                    && !mimes[..*index]
+                        .iter()
+                        .any(|(_, earlier)| Arc::ptr_eq(earlier, payload))
+            })
+            .map(|(_, (_, payload))| payload.len())
+            .fold(0usize, usize::saturating_add);
+    }
+    let mut seen = HashSet::with_capacity(mimes.len());
+    mimes
+        .iter()
+        .filter(|(_, payload)| !payload.is_empty() && seen.insert(payload_key(payload)))
+        .map(|(_, payload)| payload.len())
+        .fold(0usize, usize::saturating_add)
+}
+
 #[derive(Debug)]
 pub struct Entry {
     pub id: EntryId,
@@ -52,26 +77,7 @@ impl Entry {
     /// when aliases are not adjacent. Excludes MIME names, container overhead,
     /// and allocator/process RSS.
     pub fn byte_size(&self) -> usize {
-        if self.mimes.len() <= INLINE_DEDUP_LIMIT {
-            return self
-                .mimes
-                .iter()
-                .enumerate()
-                .filter(|(index, (_, payload))| {
-                    !payload.is_empty()
-                        && !self.mimes[..*index]
-                            .iter()
-                            .any(|(_, earlier)| Arc::ptr_eq(earlier, payload))
-                })
-                .map(|(_, (_, payload))| payload.len())
-                .fold(0usize, usize::saturating_add);
-        }
-        let mut seen = HashSet::with_capacity(self.mimes.len());
-        self.mimes
-            .iter()
-            .filter(|(_, payload)| !payload.is_empty() && seen.insert(payload_key(payload)))
-            .map(|(_, payload)| payload.len())
-            .fold(0usize, usize::saturating_add)
+        payloads_byte_size(&self.mimes)
     }
 
     pub fn preview(&self) -> &str {

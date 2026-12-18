@@ -8,10 +8,11 @@
 //! `cargo test --test e2e_memory_budget -- --ignored --nocapture`
 
 use std::{
-    fs::{self, File},
-    io::Read,
+    collections::BTreeSet,
+    fs::{self, DirBuilder, File},
+    io::{ErrorKind, Read},
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
         net::UnixListener,
     },
     path::{Path, PathBuf},
@@ -29,6 +30,9 @@ const IPC_TIMEOUT: Duration = Duration::from_secs(3);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_STEP: Duration = Duration::from_millis(20);
+/// Linux `sockaddr_un.sun_path` is 108 bytes including the trailing NUL.
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+const MAX_CREATE_ATTEMPTS: usize = 64;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -42,28 +46,84 @@ struct IsolatedEnv {
 
 impl IsolatedEnv {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "crownos-clipboard-e2e-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let run_dir = root.join("run");
-        let config_dir = root.join("config");
-        fs::create_dir_all(&run_dir).expect("create isolated XDG_RUNTIME_DIR");
-        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))
-            .expect("chmod 0700 isolated XDG_RUNTIME_DIR");
-        fs::create_dir_all(&config_dir).expect("create isolated CROWN_CONFIG_DIR");
-        fs::write(root.join("sway.conf"), "xwayland disable\n").expect("write sway.conf");
-
-        Self {
-            sway_log: root.join("sway.log"),
-            daemon_log: root.join("daemon.log"),
-            root,
-            run_dir,
-            config_dir,
+        let preferred = std::env::temp_dir();
+        let fallback = Path::new("/tmp");
+        let mut bases = vec![preferred.as_path()];
+        if preferred != fallback {
+            bases.push(fallback);
         }
+        Self::try_new_in(&bases).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    fn try_new_in(bases: &[&Path]) -> Result<Self, String> {
+        let mut errors = Vec::new();
+        for &base in bases {
+            if !base.is_dir() {
+                errors.push(format!("{} is not an existing directory", base.display()));
+                continue;
+            }
+            match Self::create_in(base) {
+                Ok(env) => return Ok(env),
+                Err(err) => errors.push(err),
+            }
+        }
+        Err(format!(
+            "cannot create isolated runtime directory within Linux's {MAX_UNIX_SOCKET_PATH_BYTES}-byte Unix socket path limit: {}",
+            errors.join("; ")
+        ))
+    }
+
+    fn create_in(base: &Path) -> Result<Self, String> {
+        for _ in 0..MAX_CREATE_ATTEMPTS {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = base.join(format!("c{:x}-{:x}", std::process::id(), id));
+            let run_dir = root.join("r");
+            validate_socket_paths(&run_dir)?;
+
+            match DirBuilder::new().mode(0o700).create(&root) {
+                Ok(()) => {
+                    let meta = fs::symlink_metadata(&root).map_err(|err| {
+                        let _ = fs::remove_dir_all(&root);
+                        format!("inspecting {}: {err}", root.display())
+                    })?;
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
+                        let _ = fs::remove_dir_all(&root);
+                        return Err(format!("{} is not a real directory", root.display()));
+                    }
+                    let setup = (|| -> std::io::Result<Self> {
+                        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+                        DirBuilder::new().mode(0o700).create(&run_dir)?;
+                        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))?;
+                        let config_dir = root.join("c");
+                        DirBuilder::new().mode(0o700).create(&config_dir)?;
+                        fs::write(root.join("sway.conf"), "xwayland disable\n")?;
+                        Ok(Self {
+                            sway_log: root.join("sway.log"),
+                            daemon_log: root.join("daemon.log"),
+                            root: root.clone(),
+                            run_dir,
+                            config_dir,
+                        })
+                    })();
+                    return setup.map_err(|err| {
+                        let _ = fs::remove_dir_all(&root);
+                        format!(
+                            "initializing {} under {}: {err}",
+                            root.display(),
+                            base.display()
+                        )
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!("creating {}: {err}", root.display()));
+                }
+            }
+        }
+        Err(format!(
+            "exhausted {MAX_CREATE_ATTEMPTS} unique directory attempts under {}",
+            base.display()
+        ))
     }
 
     fn write_clipboard_config(&self, max_history_mib: u32) {
@@ -87,6 +147,26 @@ impl Drop for IsolatedEnv {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn validate_socket_paths(run_dir: &Path) -> Result<(), String> {
+    let candidates = [
+        run_dir.join("wayland-99"),
+        run_dir.join("crownos").join("crownos-clipboard.sock"),
+        run_dir
+            .join("crownos")
+            .join(format!(".crownos-clipboard.sock.{}", u32::MAX)),
+    ];
+    for candidate in &candidates {
+        let len = candidate.as_os_str().len();
+        if len > MAX_UNIX_SOCKET_PATH_BYTES {
+            return Err(format!(
+                "socket path {} is {len} bytes, exceeding Linux's {MAX_UNIX_SOCKET_PATH_BYTES}-byte limit",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct ChildGuard {
@@ -113,24 +193,31 @@ impl ChildGuard {
         }
     }
 
-    fn wait_with_timeout(&mut self, timeout: Duration, err_path: Option<&Path>) -> ExitStatus {
+    fn wait_with_timeout(
+        &mut self,
+        timeout: Duration,
+        err_path: Option<&Path>,
+    ) -> Result<ExitStatus, String> {
         let Some(child) = &mut self.child else {
-            panic!("{} was already reaped", self.name);
+            return Err(format!("{} was already reaped", self.name));
         };
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait().expect("poll child status") {
                 self.child = None;
-                return status;
+                return Ok(status);
             }
             if Instant::now() >= deadline {
                 let _ = self.stop_bounded(KILL_TIMEOUT);
                 let err = err_path
                     .and_then(|path| fs::read_to_string(path).ok())
                     .unwrap_or_default();
-                panic!("{} timed out after {timeout:?}; stderr:\n{err}", self.name);
+                return Err(format!(
+                    "{} timed out after {timeout:?}; stderr:\n{err}",
+                    self.name
+                ));
             }
-            thread::sleep(POLL_STEP);
+            thread::sleep(POLL_STEP.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -144,7 +231,11 @@ impl ChildGuard {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(POLL_STEP),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(
+                        POLL_STEP.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
                 _ => return None,
             }
         }
@@ -187,35 +278,24 @@ fn wait_until<T>(what: &str, log_path: Option<&Path>, mut check: impl FnMut() ->
     }
 }
 
-fn wait_for_log(log_path: &Path, needle: &str, daemon: &mut ChildGuard) {
-    wait_until(&format!("log line `{needle}`"), Some(log_path), || {
-        daemon.assert_running(log_path);
-        let text = fs::read_to_string(log_path).ok()?;
-        text.contains(needle).then_some(())
-    });
-}
-
 fn is_unix_socket(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 fn find_wayland_socket(run_dir: &Path) -> Option<String> {
-    let mut candidates: Vec<String> = fs::read_dir(run_dir)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("wayland-") || name.ends_with(".lock") {
-                return None;
-            }
-            is_unix_socket(&entry.path()).then_some(name)
-        })
-        .collect();
-    candidates.sort();
+    let mut candidates = BTreeSet::new();
+    for entry in fs::read_dir(run_dir).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("wayland-") && !name.ends_with(".lock") && is_unix_socket(&entry.path())
+        {
+            candidates.insert(name);
+        }
+    }
     candidates.into_iter().next()
 }
 
 fn spawn_isolated_sway(env: &IsolatedEnv) -> (ChildGuard, String) {
+    validate_socket_paths(&env.run_dir).expect("runtime socket paths fit Linux limit");
     let log = File::create(&env.sway_log).expect("create sway log");
     let err = log.try_clone().expect("clone sway log");
     let sway = Command::new("sway")
@@ -240,6 +320,7 @@ fn spawn_isolated_sway(env: &IsolatedEnv) -> (ChildGuard, String) {
 }
 
 fn spawn_isolated_daemon(env: &IsolatedEnv, wayland_display: &str) -> ChildGuard {
+    validate_socket_paths(&env.run_dir).expect("runtime socket paths fit Linux limit");
     let log = File::create(&env.daemon_log).expect("create daemon log");
     let err = log.try_clone().expect("clone daemon log");
     let bin = env!("CARGO_BIN_EXE_crownos-clipboard");
@@ -318,11 +399,6 @@ fn copy_and_exit_retained(
         copier.stop_bounded(KILL_TIMEOUT).is_some(),
         "wl-copy did not exit within {KILL_TIMEOUT:?} after kill"
     );
-    wait_for_log(
-        &env.daemon_log,
-        &format!("offering entry {expected_id} as the Clipboard selection"),
-        daemon,
-    );
 }
 
 fn copy_and_exit_oversized(
@@ -354,14 +430,16 @@ fn copy_and_exit_oversized(
         copier.stop_bounded(KILL_TIMEOUT).is_some(),
         "wl-copy did not exit within {KILL_TIMEOUT:?} after kill"
     );
-    wait_for_log(
-        &env.daemon_log,
-        &format!("offering entry {expected_id} as the Clipboard selection"),
-        daemon,
-    );
 }
 
-fn paste_bytes(env: &IsolatedEnv, wayland_display: &str) -> Vec<u8> {
+fn try_paste_bytes(
+    env: &IsolatedEnv,
+    wayland_display: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if timeout.is_zero() {
+        return Err("paste budget exhausted".to_owned());
+    }
     let out_path = env.temp_file("wl-paste-out");
     let err_path = env.temp_file("wl-paste-err");
     let out_file = File::create(&out_path).expect("create wl-paste stdout file");
@@ -379,13 +457,57 @@ fn paste_bytes(env: &IsolatedEnv, wayland_display: &str) -> Vec<u8> {
         .spawn()
         .expect("spawn wl-paste");
     let mut guard = ChildGuard::spawn("wl-paste", child);
-    let status = guard.wait_with_timeout(WAIT_TIMEOUT, Some(&err_path));
-    assert!(
-        status.success(),
-        "wl-paste failed ({status}): {}",
-        fs::read_to_string(&err_path).unwrap_or_default()
-    );
-    fs::read(&out_path).expect("read wl-paste output")
+    let status = guard.wait_with_timeout(timeout, Some(&err_path))?;
+    if !status.success() {
+        return Err(format!(
+            "wl-paste exited with {status}: {}",
+            fs::read_to_string(&err_path).unwrap_or_default().trim()
+        ));
+    }
+    fs::read(&out_path).map_err(|err| format!("reading wl-paste output: {err}"))
+}
+
+fn paste_bytes(env: &IsolatedEnv, wayland_display: &str) -> Vec<u8> {
+    try_paste_bytes(env, wayland_display, WAIT_TIMEOUT)
+        .unwrap_or_else(|err| panic!("wl-paste failed: {err}"))
+}
+
+fn wait_for_paste(
+    env: &IsolatedEnv,
+    wayland_display: &str,
+    daemon: &mut ChildGuard,
+    expected: &[u8],
+) {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let mut last_note = String::from("no paste attempt completed");
+    loop {
+        daemon.assert_running(&env.daemon_log);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            match try_paste_bytes(env, wayland_display, remaining) {
+                Ok(bytes) if bytes == expected => return,
+                Ok(bytes) => {
+                    last_note = format!(
+                        "payload mismatch (got {} bytes, expected {} bytes)",
+                        bytes.len(),
+                        expected.len()
+                    );
+                }
+                Err(err) => {
+                    last_note = err;
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let log = fs::read_to_string(&env.daemon_log).unwrap_or_default();
+            panic!(
+                "timed out waiting for Sway to serve expected {}-byte payload ({last_note}); daemon log:\n{log}",
+                expected.len()
+            );
+        }
+        thread::sleep(POLL_STEP.min(deadline.saturating_duration_since(now)));
+    }
 }
 
 fn list_entries(client: &mut Client) -> Vec<EntrySummary> {
@@ -428,12 +550,12 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
 
     // 1. Entry 1 fits in the 1 MiB budget and outlives wl-copy.
     copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p1, 1);
-    assert_eq!(paste_bytes(&env, &wayland_display), p1);
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p1);
     assert!(drain_changed_events(&mut client) >= 1);
 
     // 2. Entry 2 (600 KiB) triggers oldest-first eviction of entry 1 (600 + 600 > 1024 KiB).
     copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p2, 2);
-    assert_eq!(paste_bytes(&env, &wayland_display), p2);
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p2);
     assert!(drain_changed_events(&mut client) >= 1);
     let list = list_entries(&mut client);
     assert_eq!(
@@ -444,7 +566,7 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
     // 3. Entry 3 (1.5 MiB) exceeds max_history_mib (1 MiB) while staying within max_entry_mib (16 MiB):
     //    it must NOT enter history or evict entry 2, yet it persists as the active clipboard.
     copy_and_exit_oversized(&env, &wayland_display, &mut daemon, &p3, 3, 1024 * KIB);
-    assert_eq!(paste_bytes(&env, &wayland_display), p3);
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p3);
     // `list_entries` round-trips through the daemon event loop after capture,
     // acting as a FIFO barrier for any `Changed` broadcast.
     let list = list_entries(&mut client);
@@ -481,9 +603,12 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
     assert!(drain_changed_events(&mut client) >= 1);
     assert_eq!(paste_bytes(&env, &wayland_display), p3);
 
-    // 6. Populate entries 4 and 5, promote entry 4 via IPC `select(4)`, and verify Wayland paste switches.
+    // 6. Populate entries 4 and 5, confirm Sway serves p5, then promote entry 4 via IPC `select(4)`
+    //    and wait until Sway actually serves p4.
     copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p4, 4);
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p4);
     copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p5, 5);
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p5);
     assert!(drain_changed_events(&mut client) >= 2);
 
     let pending = client.select(4).expect("send select(4)");
@@ -493,12 +618,7 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
     let list = list_entries(&mut client);
     assert_eq!(list.iter().map(|e| e.id).collect::<Vec<_>>(), vec![4, 5]);
     assert!(drain_changed_events(&mut client) >= 1);
-    wait_for_log(
-        &env.daemon_log,
-        "offering entry 4 as the Clipboard selection",
-        &mut daemon,
-    );
-    assert_eq!(paste_bytes(&env, &wayland_display), p4);
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p4);
 
     // 7. Clear empties retained history cleanly.
     let pending = client.clear().expect("send clear");
@@ -513,6 +633,15 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
 #[test]
 fn find_wayland_socket_ignores_lock_files_and_non_sockets() {
     let env = IsolatedEnv::new();
+    assert!(validate_socket_paths(&env.run_dir).is_ok());
+    assert_eq!(
+        fs::metadata(&env.run_dir)
+            .expect("run_dir metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
     fs::write(env.run_dir.join("wayland-0.lock"), b"").expect("create lock file");
     fs::write(env.run_dir.join("wayland-0"), b"not a socket").expect("create regular file");
     fs::create_dir(env.run_dir.join("wayland-2")).expect("create directory");
@@ -525,6 +654,32 @@ fn find_wayland_socket_ignores_lock_files_and_non_sockets() {
         find_wayland_socket(&env.run_dir),
         Some("wayland-1".to_owned())
     );
+}
+
+#[test]
+fn long_tmpdir_falls_back_to_short_runtime_dir_and_rejects_oversized_socket_paths() {
+    let holder = IsolatedEnv::new();
+    let long_base = holder.root.join("x".repeat(70));
+    fs::create_dir_all(&long_base).expect("create long base dir");
+
+    let err = match IsolatedEnv::try_new_in(&[long_base.as_path()]) {
+        Ok(_) => panic!("expected long base path to exceed 107-byte socket path limit"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("107-byte limit"),
+        "expected explicit socket length constraint in error, got: {err}"
+    );
+
+    let env = IsolatedEnv::try_new_in(&[long_base.as_path(), Path::new("/tmp")])
+        .expect("fall back to /tmp when preferred base exceeds socket limit");
+    assert!(validate_socket_paths(&env.run_dir).is_ok());
+    assert!(!env.run_dir.starts_with(&long_base));
+
+    fs::create_dir(env.ipc_dir()).expect("create crownos ipc dir");
+    let _wayland = UnixListener::bind(env.run_dir.join("wayland-1")).expect("bind wayland socket");
+    let _ipc =
+        UnixListener::bind(env.ipc_dir().join("crownos-clipboard.sock")).expect("bind ipc socket");
 }
 
 #[test]

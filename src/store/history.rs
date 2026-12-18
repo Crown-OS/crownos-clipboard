@@ -5,7 +5,10 @@ use std::{
     sync::Arc,
 };
 
-use super::{Entry, EntryId, Payloads, entry::payload_key};
+use super::{
+    Entry, EntryId, Payloads,
+    entry::{payload_key, payloads_byte_size},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PayloadRef {
@@ -76,6 +79,16 @@ impl History {
         if self.capacity == 0 || self.max_bytes == 0 {
             return (self.detached(mimes), false);
         }
+        let entry_bytes = payloads_byte_size(&mimes);
+        if entry_bytes > self.max_bytes {
+            let entry = self.detached(mimes);
+            log::debug!(
+                "entry {} ({entry_bytes} bytes) exceeds the {}-byte history budget; not retaining in history",
+                entry.id,
+                self.max_bytes
+            );
+            return (entry, false);
+        }
         if let Some(index) = self
             .entries
             .iter()
@@ -92,15 +105,6 @@ impl History {
             }
         }
         let entry = self.detached(mimes);
-        let entry_bytes = entry.byte_size();
-        if entry_bytes > self.max_bytes {
-            log::debug!(
-                "entry {} ({entry_bytes} bytes) exceeds the {}-byte history budget; not retaining in history",
-                entry.id,
-                self.max_bytes
-            );
-            return (entry, false);
-        }
         self.account(&entry);
         self.entries.push_front(Arc::clone(&entry));
         self.evict();
@@ -379,6 +383,48 @@ mod tests {
     }
 
     #[test]
+    fn oversized_duplicate_with_separate_allocations_does_not_promote_or_alter_history() {
+        let mut history = History::with_max_bytes(10, 100);
+        let shared: Arc<[u8]> = Arc::from(vec![b's'; 60]);
+        let retained_shared = history.record(vec![
+            ("text/plain".into(), Arc::clone(&shared)),
+            ("text/html".into(), shared),
+        ]);
+        let second = history.record(vec![("image/png".into(), Arc::from(vec![b'p'; 10]))]);
+        assert_eq!(ids(&history), [second.id, retained_shared.id]);
+        assert_eq!(history.total_bytes(), 70);
+
+        // Same MIME names and byte contents, but two separate 60-byte allocations (120 > 100).
+        let unshared = vec![
+            ("text/plain".into(), Arc::from(vec![b's'; 60])),
+            ("text/html".into(), Arc::from(vec![b's'; 60])),
+        ];
+        let (detached, changed) = history.record_tracked(unshared);
+        assert!(!changed);
+        assert_eq!(detached.id, 3);
+        assert!(!Arc::ptr_eq(&detached, &retained_shared));
+        assert!(history.get(detached.id).is_none());
+        assert_eq!(ids(&history), [second.id, retained_shared.id]);
+        assert_eq!(history.total_bytes(), 70);
+
+        // A fitting duplicate promotes the retained entry without advancing next_id.
+        let fitting_shared: Arc<[u8]> = Arc::from(vec![b's'; 60]);
+        let (promoted, changed) = history.record_tracked(vec![
+            ("text/plain".into(), Arc::clone(&fitting_shared)),
+            ("text/html".into(), fitting_shared),
+        ]);
+        assert!(changed);
+        assert!(Arc::ptr_eq(&promoted, &retained_shared));
+        assert_eq!(ids(&history), [retained_shared.id, second.id]);
+        assert_eq!(history.total_bytes(), 70);
+
+        let next = history.record(sized(9, 10));
+        assert_eq!(next.id, 4);
+        assert_eq!(ids(&history), [4, retained_shared.id, second.id]);
+        assert_eq!(history.total_bytes(), 80);
+    }
+
+    #[test]
     fn identical_content_bumps_instead_of_duplicating() {
         let mut history = History::with_max_bytes(10, 10);
         let first = history.record(text("a"));
@@ -588,6 +634,13 @@ mod tests {
         }
     }
 
+    fn unshare_payloads(payloads: &Payloads) -> Payloads {
+        payloads
+            .iter()
+            .map(|(mime, bytes)| (mime.clone(), Arc::from(bytes.as_ref())))
+            .collect()
+    }
+
     #[test]
     fn randomized_sequences_preserve_accounting_and_model_invariants() {
         let configs = [
@@ -616,9 +669,14 @@ mod tests {
                     let before_ids: Vec<_> = history.iter().map(|e| e.id).collect();
 
                     if op < 50 {
-                        // Insert new or duplicate payload.
+                        // Insert new, exact-Arc duplicate, or separately allocated duplicate payload.
                         let payloads = if !recent_payloads.is_empty() && rng.gen_range(3) == 0 {
-                            recent_payloads[rng.gen_range(recent_payloads.len())].clone()
+                            let cached = &recent_payloads[rng.gen_range(recent_payloads.len())];
+                            if rng.gen_range(2) == 0 {
+                                unshare_payloads(cached)
+                            } else {
+                                cached.clone()
+                            }
                         } else {
                             let fresh = random_payloads(&mut rng, &pool, max_bytes);
                             if recent_payloads.len() < 16 {
@@ -630,10 +688,11 @@ mod tests {
                             fresh
                         };
 
+                        let incoming_bytes = payloads_byte_size(&payloads);
                         let (entry, changed) = history.record_tracked(payloads.clone());
                         seen_ids.push(entry.id);
 
-                        if capacity > 0 && max_bytes > 0 {
+                        if capacity > 0 && max_bytes > 0 && incoming_bytes <= max_bytes {
                             if let Some(pos) = model.iter().position(|e| e.has_payloads(&payloads))
                             {
                                 if pos > 0
@@ -641,7 +700,7 @@ mod tests {
                                 {
                                     model.push_front(existing);
                                 }
-                            } else if entry.byte_size() <= max_bytes {
+                            } else {
                                 model.push_front(Arc::clone(&entry));
                                 while model.len() > capacity
                                     || recomputed_unique_bytes_model(&model) > max_bytes

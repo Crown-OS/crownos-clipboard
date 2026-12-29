@@ -209,10 +209,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deadline_reschedules_when_progress_was_recent() {
-        let (_reader, writer) = std::io::pipe().unwrap();
+    fn deadline_reschedules_when_progress_was_recent() -> io::Result<()> {
+        let (_reader, writer) = std::io::pipe()?;
         let sink = File::from(OwnedFd::from(writer));
-        pipe::set_nonblocking(&sink).unwrap();
+        pipe::set_nonblocking(&sink)?;
         let payload = vec![1u8; 1024];
         let mut written = 0;
         let mut last_progress = Instant::now();
@@ -221,25 +221,23 @@ mod tests {
         assert!(!remove);
         assert!(matches!(action, TimeoutAction::ToInstant(_)));
         assert_eq!(written, 0);
+        Ok(())
     }
 
     #[test]
-    fn expired_deadline_pours_and_reschedules_when_pipe_became_writable() {
-        let (mut reader, writer) = std::io::pipe().unwrap();
+    fn expired_deadline_pours_and_reschedules_when_pipe_became_writable() -> io::Result<()> {
+        let (mut reader, writer) = std::io::pipe()?;
         let sink = File::from(OwnedFd::from(writer));
-        pipe::set_nonblocking(&sink).unwrap();
+        pipe::set_nonblocking(&sink)?;
         let payload = vec![0x7au8; 256 * 1024];
         let mut written = 0;
-        assert_eq!(
-            pipe::pour(&sink, &payload, &mut written).unwrap(),
-            Flow::WouldBlock
-        );
+        assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
         let initial_written = written;
         assert!(initial_written > 0 && initial_written < payload.len());
 
         // Drain the pipe so it is writable while the timer looks expired.
         let mut received = vec![0u8; initial_written];
-        reader.read_exact(&mut received).unwrap();
+        reader.read_exact(&mut received)?;
 
         let mut last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
         let (action, remove) = handle_deadline(&sink, &payload, &mut written, &mut last_progress);
@@ -248,10 +246,9 @@ mod tests {
         assert!(written > initial_written);
         assert!(last_progress.elapsed() < Duration::from_millis(500));
 
-        // Drain until completion and verify handle_deadline finishes cleanly.
         let mut buf = vec![0u8; 64 * 1024];
         while written < payload.len() {
-            let n = reader.read(&mut buf).unwrap();
+            let n = reader.read(&mut buf)?;
             received.extend_from_slice(&buf[..n]);
             last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
             let (action, remove) =
@@ -262,25 +259,24 @@ mod tests {
             }
         }
         drop(sink);
-        reader.read_to_end(&mut received).unwrap();
+        reader.read_to_end(&mut received)?;
         assert_eq!(received, payload);
+        Ok(())
     }
 
     #[test]
-    fn expired_deadline_drops_when_pipe_is_still_full() {
-        let (_reader, writer) = std::io::pipe().unwrap();
+    fn expired_deadline_drops_when_pipe_is_still_full() -> io::Result<()> {
+        let (_reader, writer) = std::io::pipe()?;
         let sink = File::from(OwnedFd::from(writer));
-        pipe::set_nonblocking(&sink).unwrap();
+        pipe::set_nonblocking(&sink)?;
         let payload = vec![0x55u8; 256 * 1024];
         let mut written = 0;
-        assert_eq!(
-            pipe::pour(&sink, &payload, &mut written).unwrap(),
-            Flow::WouldBlock
-        );
+        assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
 
         let mut last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
         let (action, remove) = handle_deadline(&sink, &payload, &mut written, &mut last_progress);
         assert!(remove);
         assert!(matches!(action, TimeoutAction::Drop));
+        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 //! One captured selection: every mime it was offered as, with its bytes.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use crate::{EntrySummary, util::mime, util::text};
 
@@ -43,15 +43,19 @@ impl Entry {
 
     /// Bytes held, counting a payload shared by aliases once.
     pub fn byte_size(&self) -> usize {
-        let mut previous: Option<&Arc<[u8]>> = None;
+        let mut seen = HashSet::new();
         self.mimes
             .iter()
-            .filter(|(_, payload)| {
-                let fresh = previous.is_none_or(|previous| !Arc::ptr_eq(previous, payload));
-                previous = Some(payload);
-                fresh
+            .enumerate()
+            .filter(|(index, (_, payload))| {
+                if self.mimes.len() > 8 {
+                    return seen.insert(Arc::as_ptr(payload));
+                }
+                !self.mimes[..*index]
+                    .iter()
+                    .any(|(_, earlier)| Arc::ptr_eq(earlier, payload))
             })
-            .map(|(_, payload)| payload.len())
+            .map(|(_, (_, payload))| payload.len())
             .sum()
     }
 
@@ -93,6 +97,20 @@ mod tests {
     #[test]
     fn shared_aliases_count_once() {
         assert_eq!(text_entry("hello").byte_size(), 5 + 8);
+    }
+
+    #[test]
+    fn summary_counts_allocations_even_when_aliases_are_apart() {
+        let mut entry = text_entry("hello");
+        entry.mimes.swap(1, 2);
+        assert_eq!(EntrySummary::from(&entry).bytes, 13);
+        entry.mimes[2].1 = Arc::from(&b"hello"[..]);
+        assert_eq!(EntrySummary::from(&entry).bytes, 18);
+        for index in 0..16 {
+            let alias = Arc::clone(&entry.mimes[index % 3].1);
+            entry.mimes.push((format!("alias-{index}"), alias));
+        }
+        assert_eq!(EntrySummary::from(&entry).bytes, 18);
     }
 
     #[test]

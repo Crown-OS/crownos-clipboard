@@ -151,7 +151,7 @@ fn run_shared_cross_entry_scenario() {
     );
 }
 
-fn run_accounting_latency_bench() {
+fn run_accounting_latency_bench() -> anyhow::Result<()> {
     let max_entries = 50;
     let max_bytes = 4 * MIB;
     let entry_size = 64 * KIB;
@@ -185,8 +185,11 @@ fn run_accounting_latency_bench() {
     let recompute_elapsed = start.elapsed();
     black_box(acc);
 
-    // Measure duplicate promotion and clear.
-    let target_id = history.iter().last().expect("non-empty").id;
+    let target_id = history
+        .iter()
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("benchmark history is empty"))?
+        .id;
     let start = Instant::now();
     history.promote(target_id);
     let promote_elapsed = start.elapsed();
@@ -204,9 +207,10 @@ fn run_accounting_latency_bench() {
         promote_elapsed.as_secs_f64() * 1e6,
         clear_elapsed.as_secs_f64() * 1e6,
     );
+    Ok(())
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     let default_budget = Config::default().max_history_bytes;
     println!(
         "CrownOS Clipboard history memory benchmark (default max_history_bytes={})",
@@ -223,5 +227,5 @@ fn main() {
     run_cap_scenario("tight 8 MiB (20x4 MiB)", 50, 8 * MIB, 20, 4 * MIB);
     run_alias_scenario();
     run_shared_cross_entry_scenario();
-    run_accounting_latency_bench();
+    run_accounting_latency_bench()
 }

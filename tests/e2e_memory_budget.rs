@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use crownos_clipboard::{Changed, Client, EntrySummary, protocol};
 use rustix::fs::{MemfdFlags, memfd_create};
 
@@ -45,14 +46,14 @@ struct IsolatedEnv {
 }
 
 impl IsolatedEnv {
-    fn new() -> Self {
+    fn new() -> anyhow::Result<Self> {
         let preferred = std::env::temp_dir();
         let fallback = Path::new("/tmp");
         let mut bases = vec![preferred.as_path()];
         if preferred != fallback {
             bases.push(fallback);
         }
-        Self::try_new_in(&bases).unwrap_or_else(|err| panic!("{err}"))
+        Self::try_new_in(&bases).map_err(anyhow::Error::msg)
     }
 
     fn try_new_in(bases: &[&Path]) -> Result<Self, String> {
@@ -126,11 +127,13 @@ impl IsolatedEnv {
         ))
     }
 
-    fn write_clipboard_config(&self, max_history_mib: u32) {
+    fn write_clipboard_config(&self, max_history_mib: u32) -> anyhow::Result<()> {
         let contents = format!(
             "(\n    history_size: 50,\n    max_entry_mib: 16,\n    max_history_mib: {max_history_mib},\n    persist_primary: false,\n)\n"
         );
-        fs::write(self.config_dir.join("clipboard.ron"), contents).expect("write clipboard.ron");
+        fs::write(self.config_dir.join("clipboard.ron"), contents)
+            .context("write clipboard.ron")?;
+        Ok(())
     }
 
     fn ipc_dir(&self) -> PathBuf {
@@ -183,14 +186,15 @@ impl ChildGuard {
         }
     }
 
-    fn assert_running(&mut self, log_path: &Path) {
+    fn assert_running(&mut self, log_path: &Path) -> anyhow::Result<()> {
         if let Some(child) = &mut self.child
-            && let Some(status) = child.try_wait().expect("poll child status")
+            && let Some(status) = child.try_wait().context("poll child status")?
         {
             self.child = None;
             let log = fs::read_to_string(log_path).unwrap_or_default();
-            panic!("{} exited early with {status}; log:\n{log}", self.name);
+            anyhow::bail!("{} exited early with {status}; log:\n{log}", self.name);
         }
+        Ok(())
     }
 
     fn wait_with_timeout(
@@ -203,7 +207,10 @@ impl ChildGuard {
         };
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(status) = child.try_wait().expect("poll child status") {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| format!("poll child status: {error}"))?
+            {
                 self.child = None;
                 return Ok(status);
             }
@@ -262,17 +269,21 @@ fn require_tool(name: &str) {
     );
 }
 
-fn wait_until<T>(what: &str, log_path: Option<&Path>, mut check: impl FnMut() -> Option<T>) -> T {
+fn wait_until<T>(
+    what: &str,
+    log_path: Option<&Path>,
+    mut check: impl FnMut() -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<T> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
-        if let Some(value) = check() {
-            return value;
+        if let Some(value) = check()? {
+            return Ok(value);
         }
         if Instant::now() >= deadline {
             let log = log_path
                 .and_then(|path| fs::read_to_string(path).ok())
                 .unwrap_or_default();
-            panic!("timed out waiting for {what}; log:\n{log}");
+            anyhow::bail!("timed out waiting for {what}; log:\n{log}");
         }
         thread::sleep(POLL_STEP);
     }
@@ -294,10 +305,12 @@ fn find_wayland_socket(run_dir: &Path) -> Option<String> {
     candidates.into_iter().next()
 }
 
-fn spawn_isolated_sway(env: &IsolatedEnv) -> (ChildGuard, String) {
-    validate_socket_paths(&env.run_dir).expect("runtime socket paths fit Linux limit");
-    let log = File::create(&env.sway_log).expect("create sway log");
-    let err = log.try_clone().expect("clone sway log");
+fn spawn_isolated_sway(env: &IsolatedEnv) -> anyhow::Result<(ChildGuard, String)> {
+    validate_socket_paths(&env.run_dir)
+        .map_err(anyhow::Error::msg)
+        .context("runtime socket paths fit Linux limit")?;
+    let log = File::create(&env.sway_log).context("create sway log")?;
+    let err = log.try_clone().context("clone sway log")?;
     let sway = Command::new("sway")
         .arg("-c")
         .arg(env.root.join("sway.conf"))
@@ -310,19 +323,21 @@ fn spawn_isolated_sway(env: &IsolatedEnv) -> (ChildGuard, String) {
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err))
         .spawn()
-        .expect("spawn headless sway");
+        .context("spawn headless sway")?;
     let mut guard = ChildGuard::spawn("headless sway", sway);
     let display = wait_until("headless sway socket", Some(&env.sway_log), || {
-        guard.assert_running(&env.sway_log);
-        find_wayland_socket(&env.run_dir)
-    });
-    (guard, display)
+        guard.assert_running(&env.sway_log)?;
+        Ok(find_wayland_socket(&env.run_dir))
+    })?;
+    Ok((guard, display))
 }
 
-fn spawn_isolated_daemon(env: &IsolatedEnv, wayland_display: &str) -> ChildGuard {
-    validate_socket_paths(&env.run_dir).expect("runtime socket paths fit Linux limit");
-    let log = File::create(&env.daemon_log).expect("create daemon log");
-    let err = log.try_clone().expect("clone daemon log");
+fn spawn_isolated_daemon(env: &IsolatedEnv, wayland_display: &str) -> anyhow::Result<ChildGuard> {
+    validate_socket_paths(&env.run_dir)
+        .map_err(anyhow::Error::msg)
+        .context("runtime socket paths fit Linux limit")?;
+    let log = File::create(&env.daemon_log).context("create daemon log")?;
+    let err = log.try_clone().context("clone daemon log")?;
     let bin = env!("CARGO_BIN_EXE_crownos-clipboard");
     let daemon = Command::new(bin)
         .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
@@ -334,7 +349,7 @@ fn spawn_isolated_daemon(env: &IsolatedEnv, wayland_display: &str) -> ChildGuard
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err))
         .spawn()
-        .expect("spawn crownos-clipboard");
+        .context("spawn crownos-clipboard")?;
     let mut guard = ChildGuard::spawn("crownos-clipboard", daemon);
 
     let sock_path = env.ipc_dir().join("crownos-clipboard.sock");
@@ -342,23 +357,23 @@ fn spawn_isolated_daemon(env: &IsolatedEnv, wayland_display: &str) -> ChildGuard
         "crownos-clipboard IPC socket",
         Some(&env.daemon_log),
         || {
-            guard.assert_running(&env.daemon_log);
-            is_unix_socket(&sock_path).then_some(())
+            guard.assert_running(&env.daemon_log)?;
+            Ok(is_unix_socket(&sock_path).then_some(()))
         },
-    );
-    guard
+    )?;
+    Ok(guard)
 }
 
 fn spawn_wl_copy(
     env: &IsolatedEnv,
     wayland_display: &str,
     payload: &[u8],
-) -> (ChildGuard, PathBuf) {
+) -> anyhow::Result<(ChildGuard, PathBuf)> {
     let input_path = env.temp_file("wl-copy-in");
     let log_path = env.temp_file("wl-copy-log");
-    fs::write(&input_path, payload).expect("write wl-copy input file");
-    let input = File::open(&input_path).expect("open wl-copy input file");
-    let err_log = File::create(&log_path).expect("create wl-copy log");
+    fs::write(&input_path, payload).context("write wl-copy input file")?;
+    let input = File::open(&input_path).context("open wl-copy input file")?;
+    let err_log = File::create(&log_path).context("create wl-copy log")?;
 
     let copier = Command::new("wl-copy")
         .arg("--foreground")
@@ -370,8 +385,8 @@ fn spawn_wl_copy(
         .stdout(Stdio::null())
         .stderr(Stdio::from(err_log))
         .spawn()
-        .expect("spawn wl-copy");
-    (ChildGuard::spawn("wl-copy", copier), log_path)
+        .context("spawn wl-copy")?;
+    Ok((ChildGuard::spawn("wl-copy", copier), log_path))
 }
 
 fn copy_and_exit_retained(
@@ -381,24 +396,25 @@ fn copy_and_exit_retained(
     client: &mut Client,
     payload: &[u8],
     expected_id: u64,
-) {
-    let (mut copier, copier_log) = spawn_wl_copy(env, wayland_display, payload);
+) -> anyhow::Result<()> {
+    let (mut copier, copier_log) = spawn_wl_copy(env, wayland_display, payload)?;
 
     wait_until(
         &format!("IPC capture of entry {expected_id}"),
         Some(&env.daemon_log),
         || {
-            daemon.assert_running(&env.daemon_log);
-            copier.assert_running(&copier_log);
-            let list = list_entries(client);
-            (list.first().map(|e| e.id) == Some(expected_id)).then_some(())
+            daemon.assert_running(&env.daemon_log)?;
+            copier.assert_running(&copier_log)?;
+            let list = list_entries(client)?;
+            Ok((list.first().map(|e| e.id) == Some(expected_id)).then_some(()))
         },
-    );
+    )?;
 
     assert!(
         copier.stop_bounded(KILL_TIMEOUT).is_some(),
         "wl-copy did not exit within {KILL_TIMEOUT:?} after kill"
     );
+    Ok(())
 }
 
 fn copy_and_exit_oversized(
@@ -408,8 +424,8 @@ fn copy_and_exit_oversized(
     payload: &[u8],
     expected_id: u64,
     budget_bytes: usize,
-) {
-    let (mut copier, copier_log) = spawn_wl_copy(env, wayland_display, payload);
+) -> anyhow::Result<()> {
+    let (mut copier, copier_log) = spawn_wl_copy(env, wayland_display, payload)?;
 
     let needle = format!(
         "entry {expected_id} ({} bytes) exceeds the {budget_bytes}-byte history budget; not retaining in history",
@@ -419,17 +435,18 @@ fn copy_and_exit_oversized(
         &format!("log line `{needle}`"),
         Some(&env.daemon_log),
         || {
-            daemon.assert_running(&env.daemon_log);
-            copier.assert_running(&copier_log);
-            let text = fs::read_to_string(&env.daemon_log).ok()?;
-            text.contains(&needle).then_some(())
+            daemon.assert_running(&env.daemon_log)?;
+            copier.assert_running(&copier_log)?;
+            let text = fs::read_to_string(&env.daemon_log)?;
+            Ok(text.contains(&needle).then_some(()))
         },
-    );
+    )?;
 
     assert!(
         copier.stop_bounded(KILL_TIMEOUT).is_some(),
         "wl-copy did not exit within {KILL_TIMEOUT:?} after kill"
     );
+    Ok(())
 }
 
 fn try_paste_bytes(
@@ -442,8 +459,10 @@ fn try_paste_bytes(
     }
     let out_path = env.temp_file("wl-paste-out");
     let err_path = env.temp_file("wl-paste-err");
-    let out_file = File::create(&out_path).expect("create wl-paste stdout file");
-    let err_file = File::create(&err_path).expect("create wl-paste stderr file");
+    let out_file =
+        File::create(&out_path).map_err(|error| format!("create wl-paste stdout file: {error}"))?;
+    let err_file =
+        File::create(&err_path).map_err(|error| format!("create wl-paste stderr file: {error}"))?;
 
     let child = Command::new("wl-paste")
         .arg("--no-newline")
@@ -455,7 +474,7 @@ fn try_paste_bytes(
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file))
         .spawn()
-        .expect("spawn wl-paste");
+        .map_err(|error| format!("spawn wl-paste: {error}"))?;
     let mut guard = ChildGuard::spawn("wl-paste", child);
     let status = guard.wait_with_timeout(timeout, Some(&err_path))?;
     if !status.success() {
@@ -467,25 +486,20 @@ fn try_paste_bytes(
     fs::read(&out_path).map_err(|err| format!("reading wl-paste output: {err}"))
 }
 
-fn paste_bytes(env: &IsolatedEnv, wayland_display: &str) -> Vec<u8> {
-    try_paste_bytes(env, wayland_display, WAIT_TIMEOUT)
-        .unwrap_or_else(|err| panic!("wl-paste failed: {err}"))
-}
-
 fn wait_for_paste(
     env: &IsolatedEnv,
     wayland_display: &str,
     daemon: &mut ChildGuard,
     expected: &[u8],
-) {
+) -> anyhow::Result<()> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     let mut last_note = String::from("no paste attempt completed");
     loop {
-        daemon.assert_running(&env.daemon_log);
+        daemon.assert_running(&env.daemon_log)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
             match try_paste_bytes(env, wayland_display, remaining) {
-                Ok(bytes) if bytes == expected => return,
+                Ok(bytes) if bytes == expected => return Ok(()),
                 Ok(bytes) => {
                     last_note = format!(
                         "payload mismatch (got {} bytes, expected {} bytes)",
@@ -501,7 +515,7 @@ fn wait_for_paste(
         let now = Instant::now();
         if now >= deadline {
             let log = fs::read_to_string(&env.daemon_log).unwrap_or_default();
-            panic!(
+            anyhow::bail!(
                 "timed out waiting for Sway to serve expected {}-byte payload ({last_note}); daemon log:\n{log}",
                 expected.len()
             );
@@ -510,9 +524,9 @@ fn wait_for_paste(
     }
 }
 
-fn list_entries(client: &mut Client) -> Vec<EntrySummary> {
-    let pending = client.list().expect("send list");
-    client.wait(pending, Some(IPC_TIMEOUT)).expect("wait list")
+fn list_entries(client: &mut Client) -> anyhow::Result<Vec<EntrySummary>> {
+    let pending = client.list().context("send list")?;
+    client.wait(pending, Some(IPC_TIMEOUT)).context("wait list")
 }
 
 fn drain_changed_events(client: &mut Client) -> usize {
@@ -526,21 +540,21 @@ fn drain_changed_events(client: &mut Client) -> usize {
 
 #[test]
 #[ignore = "requires sway, wl-copy, and wl-paste; run with cargo test --test e2e_memory_budget -- --ignored"]
-fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
+fn isolated_custom_budget_wayland_and_live_ipc_e2e() -> anyhow::Result<()> {
     require_tool("sway");
     require_tool("wl-copy");
     require_tool("wl-paste");
 
-    let env = IsolatedEnv::new();
-    env.write_clipboard_config(1);
+    let env = IsolatedEnv::new()?;
+    env.write_clipboard_config(1)?;
 
-    let (_sway, wayland_display) = spawn_isolated_sway(&env);
-    let mut daemon = spawn_isolated_daemon(&env, &wayland_display);
+    let (_sway, wayland_display) = spawn_isolated_sway(&env)?;
+    let mut daemon = spawn_isolated_daemon(&env, &wayland_display)?;
 
-    let mut client = Client::connect_in(&env.ipc_dir()).expect("connect to isolated IPC");
+    let mut client = Client::connect_in(&env.ipc_dir()).context("connect to isolated IPC")?;
     client
         .subscribe_blocking::<Changed>(Some(IPC_TIMEOUT))
-        .expect("subscribe to Changed events");
+        .context("subscribe to Changed events")?;
 
     let p1 = vec![b'A'; 600 * KIB];
     let p2 = vec![b'B'; 600 * KIB];
@@ -549,15 +563,15 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
     let p5 = vec![b'E'; 300 * KIB];
 
     // 1. Entry 1 fits in the 1 MiB budget and outlives wl-copy.
-    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p1, 1);
-    wait_for_paste(&env, &wayland_display, &mut daemon, &p1);
+    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p1, 1)?;
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p1)?;
     assert!(drain_changed_events(&mut client) >= 1);
 
     // 2. Entry 2 (600 KiB) triggers oldest-first eviction of entry 1 (600 + 600 > 1024 KiB).
-    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p2, 2);
-    wait_for_paste(&env, &wayland_display, &mut daemon, &p2);
+    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p2, 2)?;
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p2)?;
     assert!(drain_changed_events(&mut client) >= 1);
-    let list = list_entries(&mut client);
+    let list = list_entries(&mut client)?;
     assert_eq!(
         list.iter().map(|e| (e.id, e.bytes)).collect::<Vec<_>>(),
         vec![(2, p2.len() as u64)]
@@ -565,11 +579,11 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
 
     // 3. Entry 3 (1.5 MiB) exceeds max_history_mib (1 MiB) while staying within max_entry_mib (16 MiB):
     //    it must NOT enter history or evict entry 2, yet it persists as the active clipboard.
-    copy_and_exit_oversized(&env, &wayland_display, &mut daemon, &p3, 3, 1024 * KIB);
-    wait_for_paste(&env, &wayland_display, &mut daemon, &p3);
+    copy_and_exit_oversized(&env, &wayland_display, &mut daemon, &p3, 3, 1024 * KIB)?;
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p3)?;
     // `list_entries` round-trips through the daemon event loop after capture,
     // acting as a FIFO barrier for any `Changed` broadcast.
-    let list = list_entries(&mut client);
+    let list = list_entries(&mut client)?;
     assert_eq!(
         list.iter().map(|e| (e.id, e.bytes)).collect::<Vec<_>>(),
         vec![(2, p2.len() as u64)]
@@ -581,89 +595,97 @@ fn isolated_custom_budget_wayland_and_live_ipc_e2e() {
     );
 
     // 4. Live IPC `get` retrieves entry 2's exact payload into a memfd.
-    let sink = memfd_create("e2e-get", MemfdFlags::CLOEXEC).expect("create memfd");
-    let reader = sink.try_clone().expect("clone memfd");
-    let pending = client.get(2, sink).expect("send get(2)");
+    let sink = memfd_create("e2e-get", MemfdFlags::CLOEXEC).context("create memfd")?;
+    let reader = sink.try_clone().context("clone memfd")?;
+    let pending = client.get(2, sink).context("send get(2)")?;
     let mime = client
         .wait(pending, Some(IPC_TIMEOUT))
-        .expect("wait get(2)");
+        .context("wait get(2)")?;
     assert!(!mime.is_empty());
     let mut fetched = Vec::new();
     File::from(reader)
         .read_to_end(&mut fetched)
-        .expect("read memfd");
+        .context("read memfd")?;
     assert_eq!(fetched, p2);
 
     // 5. Deleting entry 2 empties history while keeping active clipboard entry 3 pasteable.
-    let pending = client.delete(2).expect("send delete(2)");
+    let pending = client.delete(2).context("send delete(2)")?;
     client
         .wait(pending, Some(IPC_TIMEOUT))
-        .expect("wait delete(2)");
-    assert!(list_entries(&mut client).is_empty());
+        .context("wait delete(2)")?;
+    assert!(list_entries(&mut client)?.is_empty());
     assert!(drain_changed_events(&mut client) >= 1);
-    assert_eq!(paste_bytes(&env, &wayland_display), p3);
+    assert_eq!(
+        try_paste_bytes(&env, &wayland_display, WAIT_TIMEOUT).map_err(anyhow::Error::msg)?,
+        p3
+    );
 
     // 6. Populate entries 4 and 5, confirm Sway serves p5, then promote entry 4 via IPC `select(4)`
     //    and wait until Sway actually serves p4.
-    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p4, 4);
-    wait_for_paste(&env, &wayland_display, &mut daemon, &p4);
-    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p5, 5);
-    wait_for_paste(&env, &wayland_display, &mut daemon, &p5);
+    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p4, 4)?;
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p4)?;
+    copy_and_exit_retained(&env, &wayland_display, &mut daemon, &mut client, &p5, 5)?;
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p5)?;
     assert!(drain_changed_events(&mut client) >= 2);
 
-    let pending = client.select(4).expect("send select(4)");
+    let pending = client.select(4).context("send select(4)")?;
     client
         .wait(pending, Some(IPC_TIMEOUT))
-        .expect("wait select(4)");
-    let list = list_entries(&mut client);
+        .context("wait select(4)")?;
+    let list = list_entries(&mut client)?;
     assert_eq!(list.iter().map(|e| e.id).collect::<Vec<_>>(), vec![4, 5]);
     assert!(drain_changed_events(&mut client) >= 1);
-    wait_for_paste(&env, &wayland_display, &mut daemon, &p4);
+    wait_for_paste(&env, &wayland_display, &mut daemon, &p4)?;
 
     // 7. Clear empties retained history cleanly.
-    let pending = client.clear().expect("send clear");
-    client.wait(pending, Some(IPC_TIMEOUT)).expect("wait clear");
-    assert!(list_entries(&mut client).is_empty());
+    let pending = client.clear().context("send clear")?;
+    client
+        .wait(pending, Some(IPC_TIMEOUT))
+        .context("wait clear")?;
+    assert!(list_entries(&mut client)?.is_empty());
     assert!(drain_changed_events(&mut client) >= 1);
 
     drop(client);
-    daemon.assert_running(&env.daemon_log);
+    daemon.assert_running(&env.daemon_log)?;
+    Ok(())
 }
 
 #[test]
-fn find_wayland_socket_ignores_lock_files_and_non_sockets() {
-    let env = IsolatedEnv::new();
+fn find_wayland_socket_ignores_lock_files_and_non_sockets() -> anyhow::Result<()> {
+    let env = IsolatedEnv::new()?;
     assert!(validate_socket_paths(&env.run_dir).is_ok());
     assert_eq!(
         fs::metadata(&env.run_dir)
-            .expect("run_dir metadata")
+            .context("run_dir metadata")?
             .permissions()
             .mode()
             & 0o777,
         0o700
     );
-    fs::write(env.run_dir.join("wayland-0.lock"), b"").expect("create lock file");
-    fs::write(env.run_dir.join("wayland-0"), b"not a socket").expect("create regular file");
-    fs::create_dir(env.run_dir.join("wayland-2")).expect("create directory");
+    fs::write(env.run_dir.join("wayland-0.lock"), b"").context("create lock file")?;
+    fs::write(env.run_dir.join("wayland-0"), b"not a socket").context("create regular file")?;
+    fs::create_dir(env.run_dir.join("wayland-2")).context("create directory")?;
 
     assert_eq!(find_wayland_socket(&env.run_dir), None);
 
     let _listener =
-        UnixListener::bind(env.run_dir.join("wayland-1")).expect("bind real unix socket");
+        UnixListener::bind(env.run_dir.join("wayland-1")).context("bind real unix socket")?;
     assert_eq!(
         find_wayland_socket(&env.run_dir),
         Some("wayland-1".to_owned())
     );
+    Ok(())
 }
 
 #[test]
-fn long_tmpdir_falls_back_to_short_runtime_dir_and_rejects_oversized_socket_paths() {
-    let holder = IsolatedEnv::new();
+fn long_tmpdir_falls_back_to_short_runtime_dir_and_rejects_oversized_socket_paths()
+-> anyhow::Result<()> {
+    let holder = IsolatedEnv::new()?;
     let long_base = holder.root.join("x".repeat(70));
-    fs::create_dir_all(&long_base).expect("create long base dir");
+    fs::create_dir_all(&long_base).context("create long base dir")?;
 
     let err = match IsolatedEnv::try_new_in(&[long_base.as_path()]) {
-        Ok(_) => panic!("expected long base path to exceed 107-byte socket path limit"),
+        Ok(_) => anyhow::bail!("expected long base path to exceed 107-byte socket path limit"),
         Err(err) => err,
     };
     assert!(
@@ -672,26 +694,30 @@ fn long_tmpdir_falls_back_to_short_runtime_dir_and_rejects_oversized_socket_path
     );
 
     let env = IsolatedEnv::try_new_in(&[long_base.as_path(), Path::new("/tmp")])
-        .expect("fall back to /tmp when preferred base exceeds socket limit");
+        .map_err(anyhow::Error::msg)
+        .context("fall back to /tmp when preferred base exceeds socket limit")?;
     assert!(validate_socket_paths(&env.run_dir).is_ok());
     assert!(!env.run_dir.starts_with(&long_base));
 
-    fs::create_dir(env.ipc_dir()).expect("create crownos ipc dir");
-    let _wayland = UnixListener::bind(env.run_dir.join("wayland-1")).expect("bind wayland socket");
-    let _ipc =
-        UnixListener::bind(env.ipc_dir().join("crownos-clipboard.sock")).expect("bind ipc socket");
+    fs::create_dir(env.ipc_dir()).context("create crownos ipc dir")?;
+    let _wayland =
+        UnixListener::bind(env.run_dir.join("wayland-1")).context("bind wayland socket")?;
+    let _ipc = UnixListener::bind(env.ipc_dir().join("crownos-clipboard.sock"))
+        .context("bind ipc socket")?;
+    Ok(())
 }
 
 #[test]
-fn child_guard_stop_bounded_kills_and_reaps_process() {
+fn child_guard_stop_bounded_kills_and_reaps_process() -> anyhow::Result<()> {
     let child = Command::new("sleep")
         .arg("60")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn sleep");
+        .context("spawn sleep")?;
     let mut guard = ChildGuard::spawn("sleep", child);
     let status = guard.stop_bounded(KILL_TIMEOUT);
     assert!(status.is_some(), "sleep should be killed and reaped");
+    Ok(())
 }

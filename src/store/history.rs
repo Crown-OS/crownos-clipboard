@@ -713,7 +713,6 @@ mod tests {
                         let after_ids: Vec<_> = history.iter().map(|e| e.id).collect();
                         assert_eq!(changed, before_ids != after_ids);
                     } else if op < 68 {
-                        // Promote a known or missing id.
                         let target = if !seen_ids.is_empty() && rng.gen_range(5) > 0 {
                             seen_ids[rng.gen_range(seen_ids.len())]
                         } else {
@@ -732,7 +731,6 @@ mod tests {
                             expected.as_ref().map(|e| e.id)
                         );
                     } else if op < 86 {
-                        // Remove a known or missing id.
                         let target = if !seen_ids.is_empty() && rng.gen_range(5) > 0 {
                             seen_ids[rng.gen_range(seen_ids.len())]
                         } else {
@@ -748,7 +746,6 @@ mod tests {
                             expected.as_ref().map(|e| e.id)
                         );
                     } else if op < 95 {
-                        // Lookup check.
                         let target = if !seen_ids.is_empty() {
                             seen_ids[rng.gen_range(seen_ids.len())]
                         } else {
@@ -759,7 +756,6 @@ mod tests {
                             model.iter().find(|e| e.id == target).map(|e| e.id)
                         );
                     } else {
-                        // Clear history.
                         history.clear();
                         model.clear();
                     }

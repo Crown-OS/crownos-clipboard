@@ -325,6 +325,15 @@ fn reader_sees_hup(reader: &impl AsFd) -> Result<bool> {
     Ok(fds[0].revents().contains(PollFlags::HUP))
 }
 
+// The writer cannot refill the pipe until this thread dispatches the event loop.
+fn read_initial_chunk(reader: &mut std::io::PipeReader) -> Result<Vec<u8>> {
+    let mut chunk = vec![0; 64 * 1024];
+    let count = reader.read(&mut chunk)?;
+    anyhow::ensure!(count > 0, "transfer ended before the first byte");
+    chunk.truncate(count);
+    Ok(chunk)
+}
+
 fn make_payload(bytes: usize, byte: u8) -> (Arc<[u8]>, Weak<[u8]>) {
     let arc: Arc<[u8]> = vec![byte; bytes].into();
     let weak = Arc::downgrade(&arc);
@@ -427,8 +436,7 @@ fn partially_drained_stalled_reader_releases_fd_and_payload_after_deadline() -> 
 
     // Drain only the initial pipe buffer so calloop wakes up, pours another chunk,
     // hits WouldBlock again, and then the reader stalls indefinitely.
-    let mut chunk = vec![0u8; 64 * 1024];
-    reader.read_exact(&mut chunk)?;
+    read_initial_chunk(&mut reader)?;
     harness.dispatch(Duration::from_millis(20))?;
 
     let cleaned_up = dispatch_until(&mut harness, STALL_WAIT_CEILING, |_| {
@@ -498,8 +506,7 @@ fn slow_active_paste_reader_completes_without_truncation() -> Result<()> {
         writer.into(),
     );
 
-    // Read 64 KiB every 180ms (~1.44s total > 1s) to verify active slow readers
-    // keep resetting any stall deadline and receive the complete payload.
+    // Spread the transfer over 1.44 seconds regardless of the pipe capacity.
     let reader_thread = thread::spawn(move || {
         let mut received = Vec::with_capacity(total_bytes);
         let mut buf = [0u8; 64 * 1024];
@@ -509,7 +516,7 @@ fn slow_active_paste_reader_completes_without_truncation() -> Result<()> {
                 break;
             }
             received.extend_from_slice(&buf[..n]);
-            thread::sleep(Duration::from_millis(180));
+            thread::sleep(Duration::from_millis(1440).mul_f64(n as f64 / total_bytes as f64));
         }
         std::io::Result::Ok(received)
     });
@@ -629,8 +636,7 @@ fn wayland_send_active_transfer_survives_source_cancelled() -> Result<()> {
     harness.dispatch(Duration::from_millis(20))?;
 
     // Reader drains first chunk, then source is cancelled mid-transfer.
-    let mut first = vec![0u8; 64 * 1024];
-    reader.read_exact(&mut first)?;
+    let first = read_initial_chunk(&mut reader)?;
     harness.server.send_source_cancelled(source_id)?;
     harness.daemon.clear();
     harness.dispatch(Duration::from_millis(20))?;
@@ -679,8 +685,7 @@ fn expired_timer_and_writable_pipe_in_same_dispatch_completes_transfer() -> Resu
     // the pipe right before the next dispatch so both the expired timer and
     // writable pipe readiness occur in the same event-loop cycle.
     thread::sleep(Duration::from_millis(1100));
-    let mut first = vec![0u8; 64 * 1024];
-    reader.read_exact(&mut first)?;
+    let first = read_initial_chunk(&mut reader)?;
 
     harness.dispatch(Duration::from_millis(20))?;
     assert!(

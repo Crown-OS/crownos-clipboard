@@ -536,6 +536,39 @@ fn slow_active_paste_reader_completes_without_truncation() -> Result<()> {
 }
 
 #[test]
+fn a_reader_draining_less_than_one_page_per_second_keeps_the_transfer() -> Result<()> {
+    let mut harness = TestHarness::new()?;
+    let expected = vec![0x42; 256 * 1024];
+    let (mut reader, writer) = std::io::pipe()?;
+    serve::serve(
+        harness.daemon.loop_handle(),
+        Arc::from(expected.as_slice()),
+        writer.into(),
+    );
+
+    let reader_thread = thread::spawn(move || {
+        let mut prefix = [0; 256];
+        let mut received = Vec::new();
+        for _ in 0..14 {
+            reader.read_exact(&mut prefix)?;
+            received.extend_from_slice(&prefix);
+            thread::sleep(Duration::from_millis(100));
+        }
+        reader.read_to_end(&mut received)?;
+        std::io::Result::Ok(received)
+    });
+    assert!(dispatch_until(&mut harness, STALL_WAIT_CEILING, |_| {
+        Ok(reader_thread.is_finished())
+    })?);
+    let received = reader_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+    Ok(())
+}
+
+#[test]
 fn closed_paste_reader_drops_fd_and_payload_immediately() -> Result<()> {
     let mut harness = TestHarness::new()?;
     let (payload, weak_payload) = make_payload(256 * 1024, b'c');

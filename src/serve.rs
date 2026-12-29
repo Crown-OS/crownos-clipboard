@@ -21,10 +21,8 @@ use crate::{
     util::pipe::{self, Flow},
 };
 
-/// Maximum idle time without write progress before abandoning a stalled paste
-/// reader. Matches `capture::transfer::TRANSFER_TIMEOUT` so hung peers cannot
-/// retain FDs or payloads longer than 1 s, while active slow readers reset the
-/// deadline whenever bytes move.
+/// Check for progress after one second. A reader can consume part of a pipe
+/// page without freeing enough space for the next write.
 const STALL_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +57,7 @@ struct OutgoingTransfer {
     deadline: Timer,
     payload: Arc<[u8]>,
     written: usize,
+    buffered: u64,
     last_progress: Instant,
 }
 
@@ -70,6 +69,7 @@ impl OutgoingTransfer {
             deadline: Timer::from_deadline(now.checked_add(STALL_TIMEOUT).unwrap_or(now)),
             payload,
             written,
+            buffered: written as u64,
             last_progress: now,
         }
     }
@@ -79,17 +79,22 @@ fn try_pour(
     file: &File,
     payload: &[u8],
     written: &mut usize,
+    buffered: &mut u64,
     last_progress: &mut Instant,
 ) -> PourOutcome {
     let before = *written;
     match pipe::pour(file, payload, written) {
         Ok(Flow::WouldBlock) => {
-            if *written > before {
-                *last_progress = Instant::now();
-                PourOutcome::Progressed
-            } else {
-                PourOutcome::Stalled
+            let queued = rustix::io::ioctl_fionread(file).ok();
+            let drained = queued.is_some_and(|bytes| bytes < *buffered);
+            if let Some(bytes) = queued {
+                *buffered = bytes;
             }
+            if *written == before && !drained {
+                return PourOutcome::Stalled;
+            }
+            *last_progress = Instant::now();
+            PourOutcome::Progressed
         }
         Ok(Flow::Done) => PourOutcome::Finished,
         Err(error) => {
@@ -103,6 +108,7 @@ fn handle_deadline(
     sink: &File,
     payload: &[u8],
     written: &mut usize,
+    buffered: &mut u64,
     last_progress: &mut Instant,
 ) -> (TimeoutAction, bool) {
     if let Some(deadline) = last_progress.checked_add(STALL_TIMEOUT)
@@ -114,7 +120,7 @@ fn handle_deadline(
     // If the deadline fired before/alongside a writable event (or the reader
     // drained space just as the timer elapsed), try pouring once before
     // abandoning the transfer.
-    match try_pour(sink, payload, written, last_progress) {
+    match try_pour(sink, payload, written, buffered, last_progress) {
         PourOutcome::Progressed => match last_progress.checked_add(STALL_TIMEOUT) {
             Some(next) => (TimeoutAction::ToInstant(next), false),
             None => (TimeoutAction::Drop, true),
@@ -145,10 +151,11 @@ impl EventSource for OutgoingTransfer {
         let mut sink_finished = false;
         let payload = &self.payload;
         let written = &mut self.written;
+        let buffered = &mut self.buffered;
         let last_progress = &mut self.last_progress;
 
         self.sink.process_events(readiness, token, |_, file| {
-            if try_pour(file, payload, written, last_progress) == PourOutcome::Finished {
+            if try_pour(file, payload, written, buffered, last_progress) == PourOutcome::Finished {
                 sink_finished = true;
                 Ok(PostAction::Remove)
             } else {
@@ -162,7 +169,8 @@ impl EventSource for OutgoingTransfer {
         let mut timer_remove = false;
         let sink_file = self.sink.get_ref();
         self.deadline.process_events(readiness, token, |_, _| {
-            let (action, remove) = handle_deadline(sink_file, payload, written, last_progress);
+            let (action, remove) =
+                handle_deadline(sink_file, payload, written, buffered, last_progress);
             timer_remove = remove;
             action
         })?;
@@ -215,9 +223,16 @@ mod tests {
         pipe::set_nonblocking(&sink)?;
         let payload = vec![1u8; 1024];
         let mut written = 0;
+        let mut buffered = written as u64;
         let mut last_progress = Instant::now();
 
-        let (action, remove) = handle_deadline(&sink, &payload, &mut written, &mut last_progress);
+        let (action, remove) = handle_deadline(
+            &sink,
+            &payload,
+            &mut written,
+            &mut buffered,
+            &mut last_progress,
+        );
         assert!(!remove);
         assert!(matches!(action, TimeoutAction::ToInstant(_)));
         assert_eq!(written, 0);
@@ -239,8 +254,15 @@ mod tests {
         let mut received = vec![0u8; initial_written];
         reader.read_exact(&mut received)?;
 
+        let mut buffered = written as u64;
         let mut last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
-        let (action, remove) = handle_deadline(&sink, &payload, &mut written, &mut last_progress);
+        let (action, remove) = handle_deadline(
+            &sink,
+            &payload,
+            &mut written,
+            &mut buffered,
+            &mut last_progress,
+        );
         assert!(!remove);
         assert!(matches!(action, TimeoutAction::ToInstant(_)));
         assert!(written > initial_written);
@@ -251,8 +273,13 @@ mod tests {
             let n = reader.read(&mut buf)?;
             received.extend_from_slice(&buf[..n]);
             last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
-            let (action, remove) =
-                handle_deadline(&sink, &payload, &mut written, &mut last_progress);
+            let (action, remove) = handle_deadline(
+                &sink,
+                &payload,
+                &mut written,
+                &mut buffered,
+                &mut last_progress,
+            );
             if remove {
                 assert!(matches!(action, TimeoutAction::Drop));
                 break;
@@ -273,8 +300,15 @@ mod tests {
         let mut written = 0;
         assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
 
+        let mut buffered = written as u64;
         let mut last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
-        let (action, remove) = handle_deadline(&sink, &payload, &mut written, &mut last_progress);
+        let (action, remove) = handle_deadline(
+            &sink,
+            &payload,
+            &mut written,
+            &mut buffered,
+            &mut last_progress,
+        );
         assert!(remove);
         assert!(matches!(action, TimeoutAction::Drop));
         Ok(())

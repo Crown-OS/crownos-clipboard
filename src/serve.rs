@@ -32,6 +32,12 @@ enum PourOutcome {
     Finished,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteProgress {
+    Written,
+    Unchanged,
+}
+
 pub fn serve(handle: &LoopHandle<'static, Daemon>, payload: Arc<[u8]>, sink: OwnedFd) {
     if let Err(error) = start(handle, payload, sink) {
         log::debug!("a paste went unanswered: {error}");
@@ -83,7 +89,7 @@ fn queued_bytes(file: &File) -> Option<u64> {
 }
 
 fn record_would_block(
-    progressed: bool,
+    write: WriteProgress,
     queued: Option<u64>,
     buffered: &mut Option<u64>,
     last_progress: &mut Instant,
@@ -92,10 +98,12 @@ fn record_would_block(
         (Some(previous), Some(current)) => current < previous,
         _ => false,
     };
-    if queued.is_some() || progressed {
-        *buffered = queued;
+    match (write, queued) {
+        (_, Some(bytes)) => *buffered = Some(bytes),
+        (WriteProgress::Written, None) => *buffered = None,
+        (WriteProgress::Unchanged, None) => {}
     }
-    if !progressed && !drained {
+    if write == WriteProgress::Unchanged && !drained {
         return PourOutcome::Stalled;
     }
     *last_progress = Instant::now();
@@ -112,8 +120,13 @@ fn try_pour(
     let before = *written;
     match pipe::pour(file, payload, written) {
         Ok(Flow::WouldBlock) => {
+            let write = if *written > before {
+                WriteProgress::Written
+            } else {
+                WriteProgress::Unchanged
+            };
             let queued = queued_bytes(file);
-            record_would_block(*written > before, queued, buffered, last_progress)
+            record_would_block(write, queued, buffered, last_progress)
         }
         Ok(Flow::Done) => PourOutcome::Finished,
         Err(error) => {
@@ -426,7 +439,12 @@ mod tests {
         let mut buffered = None;
         let mut last_progress = stale;
         assert_eq!(
-            record_would_block(false, Some(4096), &mut buffered, &mut last_progress),
+            record_would_block(
+                WriteProgress::Unchanged,
+                Some(4096),
+                &mut buffered,
+                &mut last_progress
+            ),
             PourOutcome::Stalled
         );
         assert_eq!(buffered, Some(4096));
@@ -435,7 +453,12 @@ mod tests {
         // Query failure without write progress must not report progress and keeps
         // the prior valid baseline.
         assert_eq!(
-            record_would_block(false, None, &mut buffered, &mut last_progress),
+            record_would_block(
+                WriteProgress::Unchanged,
+                None,
+                &mut buffered,
+                &mut last_progress
+            ),
             PourOutcome::Stalled
         );
         assert_eq!(buffered, Some(4096));
@@ -444,7 +467,12 @@ mod tests {
         // Query failure after real write progress records progress and clears the
         // stale pre-write baseline.
         assert_eq!(
-            record_would_block(true, None, &mut buffered, &mut last_progress),
+            record_would_block(
+                WriteProgress::Written,
+                None,
+                &mut buffered,
+                &mut last_progress
+            ),
             PourOutcome::Progressed
         );
         assert_eq!(buffered, None);

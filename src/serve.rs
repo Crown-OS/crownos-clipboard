@@ -392,7 +392,9 @@ mod tests {
         assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
 
         let mut transfer = OutgoingTransfer::new(sink, payload.into(), written);
-        let initial_buffered = transfer.buffered.expect("pipe supports FIONREAD");
+        let initial_buffered = transfer
+            .buffered
+            .ok_or_else(|| io::Error::other("FIONREAD unavailable"))?;
 
         let mut small = [0u8; 256];
         reader.read_exact(&mut small)?;

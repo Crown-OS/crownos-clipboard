@@ -57,7 +57,7 @@ impl Daemon {
     ) -> Self {
         let device = globals.manager.get_data_device(&globals.seat, &queue, ());
         Self {
-            history: History::new(config.history_size),
+            history: History::with_max_bytes(config.history_size, config.max_history_bytes),
             config,
             handle,
             queue,
@@ -219,8 +219,9 @@ impl Daemon {
     fn keep(&mut self, kind: SelectionKind, payloads: Payloads) -> Arc<Entry> {
         match kind {
             SelectionKind::Clipboard => {
-                self.changed = true;
-                self.history.record(payloads)
+                let (entry, changed) = self.history.record_tracked(payloads);
+                self.changed |= changed;
+                entry
             }
             SelectionKind::Primary => self.history.detached(payloads),
         }

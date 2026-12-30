@@ -48,6 +48,19 @@ anyhow = { version = "1.0", optional = true }
 [dev-dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
+[[test]]
+name = "memory_budget"
+required-features = ["daemon"]
+
+[[test]]
+name = "e2e_memory_budget"
+required-features = ["daemon"]
+
+[[bench]]
+name = "memory_budget"
+harness = false
+required-features = ["daemon"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

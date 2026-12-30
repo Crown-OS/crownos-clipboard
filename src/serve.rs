@@ -57,44 +57,63 @@ struct OutgoingTransfer {
     deadline: Timer,
     payload: Arc<[u8]>,
     written: usize,
-    buffered: u64,
+    buffered: Option<u64>,
     last_progress: Instant,
 }
 
 impl OutgoingTransfer {
     fn new(sink: File, payload: Arc<[u8]>, written: usize) -> Self {
+        let buffered = queued_bytes(&sink);
         let now = Instant::now();
         Self {
             sink: Generic::new(sink, Interest::WRITE, Mode::Level),
             deadline: Timer::from_deadline(now.checked_add(STALL_TIMEOUT).unwrap_or(now)),
             payload,
             written,
-            buffered: written as u64,
+            buffered,
             last_progress: now,
         }
     }
+}
+
+fn queued_bytes(file: &File) -> Option<u64> {
+    rustix::io::ioctl_fionread(file)
+        .inspect_err(|error| log::debug!("could not query queued bytes in paste pipe: {error}"))
+        .ok()
+}
+
+fn record_would_block(
+    progressed: bool,
+    queued: Option<u64>,
+    buffered: &mut Option<u64>,
+    last_progress: &mut Instant,
+) -> PourOutcome {
+    let drained = match (*buffered, queued) {
+        (Some(previous), Some(current)) => current < previous,
+        _ => false,
+    };
+    if queued.is_some() || progressed {
+        *buffered = queued;
+    }
+    if !progressed && !drained {
+        return PourOutcome::Stalled;
+    }
+    *last_progress = Instant::now();
+    PourOutcome::Progressed
 }
 
 fn try_pour(
     file: &File,
     payload: &[u8],
     written: &mut usize,
-    buffered: &mut u64,
+    buffered: &mut Option<u64>,
     last_progress: &mut Instant,
 ) -> PourOutcome {
     let before = *written;
     match pipe::pour(file, payload, written) {
         Ok(Flow::WouldBlock) => {
-            let queued = rustix::io::ioctl_fionread(file).ok();
-            let drained = queued.is_some_and(|bytes| bytes < *buffered);
-            if let Some(bytes) = queued {
-                *buffered = bytes;
-            }
-            if *written == before && !drained {
-                return PourOutcome::Stalled;
-            }
-            *last_progress = Instant::now();
-            PourOutcome::Progressed
+            let queued = queued_bytes(file);
+            record_would_block(*written > before, queued, buffered, last_progress)
         }
         Ok(Flow::Done) => PourOutcome::Finished,
         Err(error) => {
@@ -108,7 +127,7 @@ fn handle_deadline(
     sink: &File,
     payload: &[u8],
     written: &mut usize,
-    buffered: &mut u64,
+    buffered: &mut Option<u64>,
     last_progress: &mut Instant,
 ) -> (TimeoutAction, bool) {
     if let Some(deadline) = last_progress.checked_add(STALL_TIMEOUT)
@@ -223,7 +242,7 @@ mod tests {
         pipe::set_nonblocking(&sink)?;
         let payload = vec![1u8; 1024];
         let mut written = 0;
-        let mut buffered = written as u64;
+        let mut buffered = queued_bytes(&sink);
         let mut last_progress = Instant::now();
 
         let (action, remove) = handle_deadline(
@@ -254,7 +273,7 @@ mod tests {
         let mut received = vec![0u8; initial_written];
         reader.read_exact(&mut received)?;
 
-        let mut buffered = written as u64;
+        let mut buffered = queued_bytes(&sink);
         let mut last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
         let (action, remove) = handle_deadline(
             &sink,
@@ -300,7 +319,7 @@ mod tests {
         let mut written = 0;
         assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
 
-        let mut buffered = written as u64;
+        let mut buffered = queued_bytes(&sink);
         let mut last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
         let (action, remove) = handle_deadline(
             &sink,
@@ -311,6 +330,149 @@ mod tests {
         );
         assert!(remove);
         assert!(matches!(action, TimeoutAction::Drop));
+        Ok(())
+    }
+
+    #[test]
+    fn initial_reader_drain_before_construction_does_not_extend_deadline() -> io::Result<()> {
+        let (mut reader, writer) = std::io::pipe()?;
+        let sink = File::from(OwnedFd::from(writer));
+        pipe::set_nonblocking(&sink)?;
+        let payload = vec![0x3cu8; 512 * 1024];
+        let mut written = 0;
+        assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
+        let first_written = written;
+        assert!(first_written > 0 && first_written < payload.len());
+
+        // Simulate the reader draining bytes while the initial pour is still running,
+        // followed by more bytes written before WouldBlock returns.
+        let mut drained = vec![0u8; first_written];
+        reader.read_exact(&mut drained)?;
+        assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
+        assert!(written > first_written);
+
+        let queued_before_new = rustix::io::ioctl_fionread(&sink)?;
+        assert!(queued_before_new < written as u64);
+
+        let mut transfer = OutgoingTransfer::new(sink, payload.into(), written);
+        transfer.last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
+        let (action, remove) = handle_deadline(
+            transfer.sink.get_ref(),
+            &transfer.payload,
+            &mut transfer.written,
+            &mut transfer.buffered,
+            &mut transfer.last_progress,
+        );
+        assert!(remove);
+        assert!(matches!(action, TimeoutAction::Drop));
+        assert_eq!(transfer.buffered, Some(queued_before_new));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_drain_after_construction_resets_deadline_once() -> io::Result<()> {
+        let (mut reader, writer) = std::io::pipe()?;
+        let sink = File::from(OwnedFd::from(writer));
+        pipe::set_nonblocking(&sink)?;
+        let payload = vec![0x61u8; 512 * 1024];
+        let mut written = 0;
+        assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
+
+        let mut transfer = OutgoingTransfer::new(sink, payload.into(), written);
+        let initial_buffered = transfer.buffered.expect("pipe supports FIONREAD");
+
+        let mut small = [0u8; 256];
+        reader.read_exact(&mut small)?;
+        let after_partial_drain = rustix::io::ioctl_fionread(transfer.sink.get_ref())?;
+        assert!(after_partial_drain < initial_buffered);
+
+        transfer.last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
+        let (action, remove) = handle_deadline(
+            transfer.sink.get_ref(),
+            &transfer.payload,
+            &mut transfer.written,
+            &mut transfer.buffered,
+            &mut transfer.last_progress,
+        );
+        assert!(!remove);
+        assert!(matches!(action, TimeoutAction::ToInstant(_)));
+        assert_eq!(transfer.buffered, Some(after_partial_drain));
+
+        // A second expired deadline with no further drain must drop the transfer.
+        transfer.last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
+        let (action, remove) = handle_deadline(
+            transfer.sink.get_ref(),
+            &transfer.payload,
+            &mut transfer.written,
+            &mut transfer.buffered,
+            &mut transfer.last_progress,
+        );
+        assert!(remove);
+        assert!(matches!(action, TimeoutAction::Drop));
+        Ok(())
+    }
+
+    #[test]
+    fn occupancy_query_failure_is_handled_conservatively() -> io::Result<()> {
+        // /dev/null rejects FIONREAD with ENOTTY; construction must not fall back
+        // to cumulative `written` bytes.
+        let dev_null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        let transfer = OutgoingTransfer::new(dev_null, vec![0u8; 8192].into(), 4096);
+        assert_eq!(transfer.buffered, None);
+
+        // Failed initial query followed by a successful query must establish a
+        // baseline without reporting a false drain.
+        let stale = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
+        let mut buffered = None;
+        let mut last_progress = stale;
+        assert_eq!(
+            record_would_block(false, Some(4096), &mut buffered, &mut last_progress),
+            PourOutcome::Stalled
+        );
+        assert_eq!(buffered, Some(4096));
+        assert_eq!(last_progress, stale);
+
+        // Query failure without write progress must not report progress and keeps
+        // the prior valid baseline.
+        assert_eq!(
+            record_would_block(false, None, &mut buffered, &mut last_progress),
+            PourOutcome::Stalled
+        );
+        assert_eq!(buffered, Some(4096));
+        assert_eq!(last_progress, stale);
+
+        // Query failure after real write progress records progress and clears the
+        // stale pre-write baseline.
+        assert_eq!(
+            record_would_block(true, None, &mut buffered, &mut last_progress),
+            PourOutcome::Progressed
+        );
+        assert_eq!(buffered, None);
+        assert!(last_progress > stale);
+
+        // With an unknown baseline on a real pipe, an expired deadline drops
+        // instead of claiming progress from the first observed occupancy.
+        let (mut reader, writer) = std::io::pipe()?;
+        let sink = File::from(OwnedFd::from(writer));
+        pipe::set_nonblocking(&sink)?;
+        let payload = vec![0x44u8; 512 * 1024];
+        let mut written = 0;
+        assert_eq!(pipe::pour(&sink, &payload, &mut written)?, Flow::WouldBlock);
+        let mut small = [0u8; 256];
+        reader.read_exact(&mut small)?;
+
+        let mut buffered = None;
+        let mut last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_millis(20);
+        let (action, remove) = handle_deadline(
+            &sink,
+            &payload,
+            &mut written,
+            &mut buffered,
+            &mut last_progress,
+        );
+        assert!(remove);
+        assert!(matches!(action, TimeoutAction::Drop));
+        assert_eq!(buffered, queued_bytes(&sink));
         Ok(())
     }
 }
